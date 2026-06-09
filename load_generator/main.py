@@ -1,7 +1,6 @@
 import asyncio
 import aiohttp
 import logging
-import os
 import random
 import time
 import argparse
