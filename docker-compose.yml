@@ -7,25 +7,29 @@ services:
     container_name: classifier-service
     ports:
       - "8080:8080"
-    env_file:
-      - .env
     environment:
       - PYTHONUNBUFFERED=1
+      - HF_HOME=/model_cache
+      - BATCH_WINDOW_MS=200
+      - MAX_BATCH_SIZE=8
+      - MAX_QUEUE_SIZE=128
+      - HF_MODEL=facebook/bart-large-mnli
+    volumes:
+      - model_cache:/model_cache
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 15s
       timeout: 5s
-      retries: 5
-      start_period: 10s
+      retries: 10
+      # Model download on first run can take several minutes
+      start_period: 600s
 
   load-generator:
     build:
       context: ./load_generator
       dockerfile: Dockerfile
     container_name: load-generator
-    env_file:
-      - .env
     depends_on:
       classifier-service:
         condition: service_healthy
@@ -65,5 +69,6 @@ services:
       - prometheus
 
 volumes:
+  model_cache:
   prometheus_data:
   grafana_data:

@@ -1,27 +1,23 @@
-# Imports
 import asyncio
-import json
 import logging
 import os
-import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-import httpx
 from fastapi import FastAPI, HTTPException
 from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
 from pydantic import BaseModel
+from transformers import pipeline as hf_pipeline
 
 log = logging.getLogger(__name__)
 
 # Env Variables
-OPENAI_API_BASE = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
-OPENAI_API_KEY  = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL    = os.getenv("OPENAI_MODEL",   "gpt-4o-mini")
 BATCH_WINDOW_MS = int(os.getenv("BATCH_WINDOW_MS", "200"))
 MAX_BATCH_SIZE  = int(os.getenv("MAX_BATCH_SIZE",  "8"))
 MAX_QUEUE_SIZE  = int(os.getenv("MAX_QUEUE_SIZE",  "128"))
+HF_MODEL        = os.getenv("HF_MODEL", "facebook/bart-large-mnli")
 
 LABELS = [
     "sachliche Kritik",
@@ -32,29 +28,45 @@ LABELS = [
     "Desinformation oder Verschwörung",
 ]
 
-SYSTEM_PROMPT = (
-    "Du klassifizierst Kommentare einer deutschen Online-Zeitung. "
-    "Eingabe: JSON-Array von Strings. "
-    f"Erlaubte Kategorien: {json.dumps(LABELS, ensure_ascii=False)}. "
-    "Ausgabe: JSON-Array mit {\"label\": \"...\", \"score\": 0.0–1.0} pro Kommentar. "
-    "Kein Markdown, kein Text außerhalb des Arrays. Reihenfolge beibehalten."
-)
-
 # Metrics
-comments_total = Counter("comments_classified_total", "Classified comments")
-batches_total = Counter("batches_processed_total", "Processed batches")
-batch_size = Histogram("batch_size", "Batch size", buckets=list(range(1, MAX_BATCH_SIZE + 2)))
-inference_duration  = Histogram("batch_inference_duration_seconds","API call duration",  buckets=[.1,.5,1,2,5,10,30])
-wait_time = Histogram("batch_wait_time_seconds", "Queue wait time", buckets=[.01,.05,.1,.2,.5,1,2])
-queue_size = Gauge("microbatch_queue_size", "Queue depth")
-by_label = Counter("comments_classified_by_label_total","Comments per label", ["label"])
+comments_total     = Counter("comments_classified_total", "Classified comments")
+batches_total      = Counter("batches_processed_total", "Processed batches")
+batch_size_hist    = Histogram("batch_size", "Batch size", buckets=list(range(1, MAX_BATCH_SIZE + 2)))
+inference_duration = Histogram("batch_inference_duration_seconds", "Inference duration", buckets=[.1,.5,1,2,5,10,30])
+wait_time          = Histogram("batch_wait_time_seconds", "Queue wait time", buckets=[.01,.05,.1,.2,.5,1,2])
+queue_size         = Gauge("microbatch_queue_size", "Queue depth")
+by_label           = Counter("comments_classified_by_label_total", "Comments per label", ["label"])
 
-# Microbatcher
+
 @dataclass
 class BatchItem:
     comment:      str
     future:       asyncio.Future
     enqueue_time: float = field(default_factory=time.monotonic)
+
+
+_executor: ThreadPoolExecutor | None = None
+_classifier = None
+
+def _run_inference(comments: list[str]) -> list[dict]:
+    # Send comments to the zero-shot pipeline
+    results = _classifier(comments, candidate_labels=LABELS, truncation=True)
+    if isinstance(results, dict):
+        results = [results]
+    # return the result, with the most fitting label
+    return [{"label": r["labels"][0], "score": float(r["scores"][0])} for r in results]
+
+
+async def _call_inference(comments: list[str]) -> list[dict]:
+    # Start the timer
+    t0 = time.monotonic()
+    # Get the event loop
+    loop = asyncio.get_running_loop()
+    # Submit to executor
+    results = await loop.run_in_executor(_executor, _run_inference, comments)
+    # Measure how long the inference took
+    inference_duration.observe(time.monotonic() - t0)
+    return results
 
 
 class MicroBatcher:
@@ -91,8 +103,8 @@ class MicroBatcher:
             batch = await self._collect(first)
             queue_size.set(self.queue.qsize())
             try:
-                batch_size.observe(len(batch))
-                results = await _call_api([i.comment for i in batch])
+                batch_size_hist.observe(len(batch))
+                results = await _call_inference([i.comment for i in batch])
                 batches_total.inc()
                 comments_total.inc(len(batch))
                 for item, result in zip(batch, results):
@@ -109,57 +121,27 @@ class MicroBatcher:
 
 batcher = MicroBatcher()
 
-# API
-http: httpx.AsyncClient | None = None
-
-async def _call_api(comments: list[str]) -> list[dict]:
-    t0 = time.monotonic()
-    resp = await http.post(
-        f"{OPENAI_API_BASE}/chat/completions",
-        headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
-        json={
-            "model": OPENAI_MODEL,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",   "content": json.dumps(comments, ensure_ascii=False)},
-            ],
-            "temperature": 0,
-        },
-        timeout=30.0,
-    )
-    resp.raise_for_status()
-    inference_duration.observe(time.monotonic() - t0)
-
-    choice  = resp.json()["choices"][0]
-    raw     = choice["message"]["content"] or ""
-    log.debug("finish_reason=%s raw=%r", choice.get("finish_reason"), raw[:200])
-    if not raw:
-        raise ValueError(f"empty response from API (finish_reason={choice.get('finish_reason')})")
-    results = json.loads(raw[raw.index("["):raw.rindex("]") + 1])
-    while len(results) < len(comments):
-        results.append({"label": LABELS[0], "score": 0.0})
-    return results[:len(comments)]
-
-
-# App
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global http
-    if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY not set")
-    http = httpx.AsyncClient()
+    global _executor, _classifier
+    log.info("loading model %s …", HF_MODEL)
+    # Download the model
+    _classifier = hf_pipeline("zero-shot-classification", model=HF_MODEL)
+    # Define the thread pool that will execute the inference
+    _executor = ThreadPoolExecutor(max_workers=1)
+    # Start the microbatching service
     batcher.start()
-    log.info("ready  model=%s  base=%s", OPENAI_MODEL, OPENAI_API_BASE)
+    log.info("ready  model=%s", HF_MODEL)
     yield
     if batcher._worker:
         batcher._worker.cancel()
-    await http.aclose()
+    _executor.shutdown(wait=False)
 
 
 app = FastAPI(lifespan=lifespan)
 app.mount("/metrics", make_asgi_app())
 
-
+# Define the classes for the in- and output
 class CommentIn(BaseModel):
     comment: str
 
@@ -172,9 +154,11 @@ class CommentOut(BaseModel):
 @app.post("/classify", response_model=CommentOut)
 async def classify(req: CommentIn):
     try:
+        # Send the input (comment) to the batcher, to retrieve a label
         result = await batcher.submit(req.comment)
     except Exception as exc:
         raise HTTPException(502, detail=str(exc))
+    # return the result
     return CommentOut(comment=req.comment, **result)
 
 @app.get("/health")
