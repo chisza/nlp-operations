@@ -1,0 +1,65 @@
+{
+  "title": "30Sekunden Comment Classifier",
+  "uid": "nlp-classifier",
+  "refresh": "10s",
+  "time": { "from": "now-15m", "to": "now" },
+  "schemaVersion": 38,
+  "panels": [
+    {
+      "id": 1, "type": "timeseries",
+      "title": "Kommentare pro Sekunde",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus" },
+      "targets": [{ "expr": "rate(comments_classified_total[1m])", "legendFormat": "comments/s", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] }
+    },
+    {
+      "id": 2, "type": "timeseries",
+      "title": "Batches pro Minute",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus" },
+      "targets": [{ "expr": "rate(batches_processed_total[1m]) * 60", "legendFormat": "batches/min", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] }
+    },
+    {
+      "id": 3, "type": "timeseries",
+      "title": "Durchschnittliche Batch-Grösse",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus" },
+      "targets": [{ "expr": "rate(batch_size_sum[1m]) / rate(batch_size_count[1m])", "legendFormat": "avg batch size", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 8 }, "overrides": [] }
+    },
+    {
+      "id": 4, "type": "timeseries",
+      "title": "p95 Inference-Latenz",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus" },
+      "targets": [{ "expr": "histogram_quantile(0.95, rate(batch_inference_duration_seconds_bucket[5m]))", "legendFormat": "p95", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+    },
+    {
+      "id": 5, "type": "timeseries",
+      "title": "p95 Batch-Wartezeit",
+      "gridPos": { "x": 0, "y": 16, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus" },
+      "targets": [{ "expr": "histogram_quantile(0.95, rate(batch_wait_time_seconds_bucket[5m]))", "legendFormat": "p95", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+    },
+    {
+      "id": 6, "type": "timeseries",
+      "title": "Queue-Grösse",
+      "gridPos": { "x": 12, "y": 16, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus" },
+      "targets": [{ "expr": "microbatch_queue_size", "legendFormat": "queue depth", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] }
+    },
+    {
+      "id": 7, "type": "timeseries",
+      "title": "Kommentare nach Label",
+      "gridPos": { "x": 0, "y": 24, "w": 24, "h": 8 },
+      "datasource": { "type": "prometheus" },
+      "targets": [{ "expr": "sum by (label) (rate(comments_classified_by_label_total[5m]))", "legendFormat": "{{label}}", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] }
+    }
+  ]
+}
